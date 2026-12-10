@@ -65,6 +65,24 @@ try {
 }
 ```
 
+### 在云上调用工具 Sandbox
+
+工具 Sandbox 仅适用于部署在 AgentCore 云上运行环境中的 Agent。使用当前会话的 `sessionId` 和工具环境的 `environmentId` 创建 `Sandbox`，即可执行命令和操作文件。
+
+`AGENTCORE_RUNTIME_MANAGER_GATEWAY_ADDRESS` 只填写 AI 网关的基础地址（如 `http://gateway.example.com`），不含 `/tools`。SDK 会自动拼接工具路径，例如 `/tools/process.Process/Start`。
+
+```typescript
+import { Sandbox } from 'alibabacloud-agentcore-sdk/runtime';
+
+const sandbox = new Sandbox({ sessionId, environmentId });
+const { stdout, exitCode } = await sandbox.commands.run('pwd');
+const entries = await sandbox.filesystem.list('/tmp');
+```
+
+`commands.run` 返回标准输出、标准错误和退出码。文件操作使用 Sandbox 内的绝对路径，支持 `list`、`stat`、`read`、`write`、`mkdir`、`remove` 和 `rename`。
+
+SDK 不会自动重试工具操作。若 `SandboxError.code` 为 `NotForwarded`，操作尚未执行，此时收到 429、503 或 504 可稍后重试。如果错误中包含 `retryAfter`，请按其指定的时间重试。若错误码为 `OutcomeUnknown`，命令或文件修改可能已经执行，重试前请先核对结果。
+
 ### 本地调试高代码 Agent
 
 1. 安装 Node.js SDK `0.1.12` 或更高版本。
