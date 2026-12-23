@@ -6,6 +6,7 @@ import { currentContext } from './context';
 
 export interface RunOptions {
   cwd?: string;
+  /** Total request timeout in milliseconds. Omit or set to 0 for 5 minutes. */
   timeoutMs?: number;
 }
 
@@ -195,7 +196,7 @@ export class SandboxGateway {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647) {
       throw new SandboxError('InvalidArgument', 'timeoutMs must be a nonnegative Node.js timer duration');
     }
-    const timeout = timeoutMs || 30_000;
+    const timeout = timeoutMs || 300_000;
     const deadline = AbortSignal.timeout(timeout);
     return this.request('/process.Process/Start', {
       method: 'POST', body: startFrame(command, cwd),

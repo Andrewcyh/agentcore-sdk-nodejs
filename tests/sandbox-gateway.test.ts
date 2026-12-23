@@ -19,7 +19,7 @@ it('sends the native envd command and waits for both exit and stream status', as
     expect(init.redirect).toBe('manual');
     expect(init.headers).toMatchObject({
       'X-Session-Id': 'session-1', 'X-Environment-Id': 'tools-a', 'X-Channel-Type': 'api',
-      'Content-Type': 'application/connect+json', 'Connect-Timeout-Ms': '30000',
+      'Content-Type': 'application/connect+json', 'Connect-Timeout-Ms': '300000',
     });
     const body = init.body as Buffer;
     expect(body.readUInt32BE(1)).toBe(body.length - 5);
@@ -35,6 +35,18 @@ it('sends the native envd command and waits for both exit and stream status', as
   vi.stubGlobal('fetch', fetch);
   await expect(gateway.run('exit 7', { cwd: '/work' })).resolves.toEqual({ stdout: '测试', stderr: 'err', exitCode: 7 });
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  [0, '300000'],
+  [5000, '5000'],
+] as const)('sends the command timeout for timeoutMs=%i', async (timeoutMs, expected) => {
+  const fetch = vi.fn().mockResolvedValue(new Response(Buffer.concat([
+    frame({ event: { start: {} } }), frame({ event: { end: {} } }), frame({}, 2),
+  ])));
+  vi.stubGlobal('fetch', fetch);
+  await gateway.run('true', { timeoutMs });
+  expect(fetch.mock.calls[0]?.[1].headers['Connect-Timeout-Ms']).toBe(expected);
 });
 
 it.each([
