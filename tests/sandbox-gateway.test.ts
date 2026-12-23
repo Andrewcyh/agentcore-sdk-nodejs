@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { SandboxGateway } from '../src/runtime/sandbox-gateway';
+import { SandboxError, SandboxGateway } from '../src/runtime/sandbox-gateway';
 
 const gateway = new SandboxGateway('https://tools.example/base', 'session-1', 'tools-a');
 afterEach(() => vi.unstubAllGlobals());
@@ -37,6 +37,40 @@ it('sends the native envd command and waits for both exit and stream status', as
   expect(fetch).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  ['ENOENT', 'chdir /work: no such file or directory', 'no such file or directory'],
+  ['EACCES', 'chdir /work: permission denied', 'permission denied'],
+  ['invalid_argument', "cwd '/work' does not exist", 'does not exist'],
+  ['internal', "error creating stdout pipe for command 'pwd': pipe2: too many open files", 'too many open files'],
+  [undefined, 'spawn failed: no such file or directory', 'no such file or directory'],
+])('retains the reported start error %s without inferring an errno', async (code, message, reason) => {
+  const request = vi.fn().mockResolvedValue(new Response(frame({ error: { code, message } }, 2)));
+  vi.stubGlobal('fetch', request);
+  await expect(gateway.run('pwd', { cwd: '/work' })).rejects.toMatchObject({
+    code: 'OperationFailed', upstreamCode: code, status: 200, message: expect.stringContaining(reason),
+  });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the cause of a process start failure without echoing the command', async () => {
+  const command = 'echo ENOENT PRIVATE_VALUE';
+  const error = { code: 'invalid_argument', message: `error starting process '/bin/bash -l -c ${command}': fork/exec /bin/bash: permission denied` };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(frame({ error }, 2))));
+  const failure = await gateway.run(command).catch(err => err);
+  expect(failure).toBeInstanceOf(SandboxError);
+  expect(failure).toMatchObject({ code: 'OperationFailed', upstreamCode: 'invalid_argument', message: expect.stringContaining('permission denied') });
+  expect(String(failure)).not.toMatch(/PRIVATE_VALUE|bash|ENOENT/);
+});
+
+it('keeps an error after start uncertain and never replays the command', async () => {
+  const request = vi.fn().mockResolvedValue(new Response(Buffer.concat([
+    frame({ event: { start: {} } }), frame({ error: { code: 'unavailable', message: 'connection reset by peer' } }, 2),
+  ])));
+  vi.stubGlobal('fetch', request);
+  await expect(gateway.run('pwd')).rejects.toMatchObject({ code: 'OutcomeUnknown', upstreamCode: 'unavailable' });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 it('reports an interrupted command or upload once without replay', async () => {
   const fetch = vi.fn()
     .mockResolvedValueOnce(new Response(Buffer.concat([frame({ event: { start: {} } }), frame({}, 2)])))
@@ -46,6 +80,53 @@ it('reports an interrupted command or upload once without replay', async () => {
   await expect(gateway.write('/data', new Uint8Array())).rejects.toMatchObject({ code: 'OutcomeUnknown' });
   await expect(gateway.read('relative')).rejects.toMatchObject({ code: 'InvalidArgument' });
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('keeps only the safe part of a structured HTTP error', async () => {
+  const error = {
+    code: 'AccessDenied',
+    message: 'Access denied; Authorization: Bearer PRIVATE_KEY https://example.org/?signature=PRIVATE_SIGN\n    at PRIVATE_STACK',
+    headers: { Cookie: 'PRIVATE_COOKIE' }, command: 'echo PRIVATE_CMD',
+  };
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ error }, { status: 403 })));
+  const failure = await gateway.read('/file').catch(err => err);
+  expect(failure).toMatchObject({ code: 'OperationFailed', upstreamCode: 'AccessDenied', status: 403, message: expect.stringContaining('Access denied') });
+  expect(String(failure) + JSON.stringify(failure)).not.toMatch(/PRIVATE|Authorization|example.org/);
+});
+
+it('keeps the file service code separate from the HTTP status', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({
+    code: 404, message: "path '/work/data' does not exist",
+  }, { status: 404 })));
+  await expect(gateway.read('/work/data')).rejects.toMatchObject({
+    code: 'OperationFailed', status: 404, upstreamCode: '404', message: expect.stringContaining('Path does not exist'),
+  });
+});
+
+it.each([
+  '<html>PRIVATE_PAGE</html>',
+  JSON.stringify({ code: 'TooLarge', message: 'PRIVATE'.repeat(2000) }),
+  JSON.stringify({ code: 'Bearer PRIVATE_KEY', message: 'echo PRIVATE_VALUE' }),
+])('falls back safely for unrecognized or oversized HTTP errors', async body => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status: 403 })));
+  await expect(gateway.run('echo PRIVATE_VALUE')).rejects.toMatchObject({
+    code: 'OperationFailed', status: 403, upstreamCode: undefined, message: 'Tool request returned HTTP 403',
+  });
+});
+
+it('preserves network codes without leaking transport exceptions or replaying requests', async () => {
+  const cause = Object.assign(new Error('PRIVATE_URL'), { code: 'ECONNRESET' });
+  const request = vi.fn()
+    .mockRejectedValueOnce(new TypeError('fetch failed', { cause }))
+    .mockRejectedValueOnce(Object.assign(new Error('PRIVATE_HOST'), { code: 'ENOTFOUND' }));
+  vi.stubGlobal('fetch', request);
+  await expect(gateway.run('pwd')).rejects.toMatchObject({
+    code: 'OutcomeUnknown', upstreamCode: 'ECONNRESET', message: expect.not.stringContaining('PRIVATE'),
+  });
+  await expect(gateway.read('/file')).rejects.toMatchObject({
+    code: 'OperationFailed', upstreamCode: 'ENOTFOUND', message: expect.not.stringContaining('PRIVATE'),
+  });
+  expect(request).toHaveBeenCalledTimes(2);
 });
 
 it('routes metadata RPCs and transfers bytes on /files as the same user', async () => {
@@ -116,13 +197,15 @@ it('rejects a tool request redirect without issuing a second request', async () 
 
 it('rejects a partial file read and an unconfirmed upload, and accepts a completed upload', async () => {
   const request = vi.fn()
-    .mockResolvedValueOnce(new Response('partial', { status: 206 }))
-    .mockResolvedValueOnce(new Response(null, { status: 202 }))
+    .mockResolvedValueOnce(Response.json({ code: 'PRIVATE_FILE_DATA' }, { status: 206 }))
+    .mockResolvedValueOnce(Response.json({ code: 'Pending', message: 'Upload pending' }, { status: 202 }))
     .mockResolvedValueOnce(new Response(null, { status: 200 }));
   vi.stubGlobal('fetch', request);
 
-  await expect(gateway.read('/file')).rejects.toMatchObject({ code: 'OperationFailed' });
-  await expect(gateway.write('/file', new Uint8Array())).rejects.toMatchObject({ code: 'OutcomeUnknown' });
+  await expect(gateway.read('/file')).rejects.toMatchObject({ code: 'OperationFailed', status: 206, upstreamCode: undefined });
+  await expect(gateway.write('/file', new Uint8Array())).rejects.toMatchObject({
+    code: 'OutcomeUnknown', status: 202, upstreamCode: 'Pending', message: expect.stringContaining('Upload pending'),
+  });
   await expect(gateway.write('/file', new Uint8Array())).resolves.toBeUndefined();
   expect(request).toHaveBeenCalledTimes(3);
 });

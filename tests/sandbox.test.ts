@@ -47,8 +47,21 @@ it.each([403, 429, 503, 504])('reports an explicit pre-dispatch HTTP %i without 
 it('keeps a mutation outcome unknown when a 503 may have followed execution', async () => {
   const request = vi.fn().mockResolvedValueOnce(Response.json({ code: 'backend_error' }, { status: 503 }));
   vi.stubGlobal('fetch', request);
-  await expect(new Sandbox(target).filesystem.remove('/tmp/output')).rejects.toMatchObject({ code: 'OutcomeUnknown', status: 503 });
+  await expect(new Sandbox(target).filesystem.remove('/tmp/output')).rejects.toMatchObject({
+    code: 'OutcomeUnknown', status: 503, upstreamCode: 'backend_error',
+  });
   expect(request.mock.calls[0]?.[0]).toBe('https://tools.example/tools/filesystem.Filesystem/Remove');
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the dispatch decision and retry delay alongside a gateway error', async () => {
+  const request = vi.fn().mockResolvedValue(Response.json({ code: 'RateLimited', message: 'Too many requests' }, {
+    status: 429, headers: { 'X-Tool-Dispatch': 'not-forwarded', 'Retry-After': '5' },
+  }));
+  vi.stubGlobal('fetch', request);
+  await expect(new Sandbox(target).commands.run('pwd')).rejects.toMatchObject({
+    code: 'NotForwarded', status: 429, retryAfter: '5', upstreamCode: 'RateLimited', message: expect.stringContaining('Too many requests'),
+  });
   expect(request).toHaveBeenCalledTimes(1);
 });
 

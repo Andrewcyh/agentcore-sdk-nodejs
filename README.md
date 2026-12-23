@@ -79,7 +79,9 @@ const { stdout, exitCode } = await sandbox.commands.run('pwd');
 const entries = await sandbox.filesystem.list('/tmp');
 ```
 
-`commands.run` 返回标准输出、标准错误和退出码。文件操作使用 Sandbox 内的绝对路径，支持 `list`、`stat`、`read`、`write`、`mkdir`、`remove` 和 `rename`。
+`commands.run` 返回标准输出、标准错误和退出码。命令以非零状态退出时，也会正常返回这三项。文件操作使用 Sandbox 内的绝对路径，支持 `list`、`stat`、`read`、`write`、`mkdir`、`remove` 和 `rename`。
+
+工具调用失败时，用 `SandboxError.code` 判断 SDK 错误分类。`message` 提供安全摘要，`status` 记录收到的 HTTP 状态，`upstreamCode` 以字符串保留上游或网络层提供的错误码。例如，启动失败时，`code` 为 `OperationFailed`，`upstreamCode` 可能是 `ENOENT`、`EACCES` 或 Connect 返回的 `invalid_argument`。若上游没有提供结构化错误码，`upstreamCode` 为 `undefined`。
 
 SDK 不会自动重试工具操作。若 `SandboxError.code` 为 `NotForwarded`，操作尚未执行，此时收到 429、503 或 504 可稍后重试。如果错误中包含 `retryAfter`，请按其指定的时间重试。若错误码为 `OutcomeUnknown`，命令或文件修改可能已经执行，重试前请先核对结果。
 

@@ -1,4 +1,7 @@
+import { getSystemErrorMap } from 'node:util';
 import { AgentCoreError } from '../errors';
+import { readBytes } from '../http';
+import { safeErrorMessage } from '../logging';
 import { currentContext } from './context';
 
 export interface RunOptions {
@@ -20,8 +23,58 @@ export interface Entry {
 }
 
 export class SandboxError extends AgentCoreError {
-  constructor(override readonly code: string, message: string, readonly status?: number, readonly retryAfter?: string) {
+  constructor(override readonly code: string, message: string, readonly status?: number, readonly retryAfter?: string,
+    readonly upstreamCode?: string) {
     super(message);
+  }
+}
+
+interface UpstreamError {
+  code?: unknown;
+  message?: unknown;
+}
+
+function errorCode(value: unknown): string | undefined {
+  // envd's /files API uses integer codes, while Connect and Node use strings.
+  if (Number.isSafeInteger(value)) return String(value);
+  if (typeof value === 'string' && /^[\w.-]{1,64}$/.test(value) && safeErrorMessage(value) === value) return value;
+}
+
+const systemReasons = new Set([...getSystemErrorMap().values()].flat());
+
+// envd can quote the entire shell command before the actual system error.
+// Only keep recognized reasons. Never infer an upstream code from this text.
+function safeReason(message: unknown): string | undefined {
+  if (typeof message !== 'string') return;
+  if (/^cwd '.*' does not exist$/s.test(message)) return 'Working directory does not exist';
+  if (/^path '.*' does not exist$/s.test(message)) return 'Path does not exist';
+  const detail = message.replace(/^error (?:starting process|creating std\w+ pipe for command) '.*': /s, '');
+  const cause = detail.slice(detail.lastIndexOf(':') + 1).trim();
+  if (systemReasons.has(cause)) return cause;
+  return detail.match(/\b(?:permission denied|access denied|forbidden|unauthorized|invalid signature|too many requests|deadline exceeded|timed out|upload pending)\b/i)?.[0]
+    ?? detail.match(/\b(?:no such file or directory|not enough disk space|is a directory|already exists|not found|does not exist|ENOENT|EACCES)\b/i)?.[0];
+}
+
+function failure(code: string, summary: string, error?: UpstreamError, status?: number, retryAfter?: string) {
+  const upstreamCode = errorCode(error?.code);
+  const reason = safeReason(error?.message) ?? upstreamCode;
+  return new SandboxError(code, reason ? `${summary}: ${reason}` : summary, status, retryAfter, upstreamCode);
+}
+
+async function readError(res: Response): Promise<UpstreamError | undefined> {
+  // A partial download contains file data, even when its content type is JSON.
+  if (res.status === 206) {
+    await res.body?.cancel().catch(() => undefined);
+    return;
+  }
+  try {
+    const bytes = await readBytes(res, 8192, 'Sandbox error');
+    const body = JSON.parse(new TextDecoder().decode(bytes));
+    const error = body?.error && typeof body.error === 'object' ? body.error : body;
+    return { code: error?.code ?? error?.Code, message: error?.message ?? error?.Message };
+  } catch {
+    // Keep the HTTP status and dispatch decision even if the error body is unreadable.
+    return;
   }
 }
 
@@ -63,7 +116,7 @@ function startFrame(command: string, cwd?: string) {
 
 // Connect streams wrap each JSON message in a flag byte and a four-byte length.
 // Process exit and the final Connect status are independent acknowledgements.
-function commandResult(bytes: Buffer): CommandResult {
+function commandResult(bytes: Buffer, status: number): CommandResult {
   const stdout: Buffer[] = [];
   const stderr: Buffer[] = [];
   let started = false;
@@ -76,8 +129,11 @@ function commandResult(bytes: Buffer): CommandResult {
     const frame = JSON.parse(bytes.toString('utf8', offset, offset + length));
     offset += length;
     if (flags === 2) {
-      if (frame.error && !started) throw new SandboxError('OperationFailed', 'Sandbox rejected the command');
-      if (!frame.error && started && exitCode !== undefined && offset === bytes.length) {
+      if (frame.error) {
+        if (!started) throw failure('OperationFailed', 'Sandbox rejected the command', frame.error, status);
+        throw failure('OutcomeUnknown', 'Command stream ended without a confirmed result', frame.error, status);
+      }
+      if (started && exitCode !== undefined && offset === bytes.length) {
         return { stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString(), exitCode };
       }
       break;
@@ -90,7 +146,7 @@ function commandResult(bytes: Buffer): CommandResult {
     if (event?.data?.stderr) stderr.push(Buffer.from(event.data.stderr, 'base64'));
     if (event?.end) exitCode = event.end.exitCode ?? 0;
   }
-  throw new SandboxError('OutcomeUnknown', 'Command stream ended without a confirmed result');
+  throw new SandboxError('OutcomeUnknown', 'Command stream ended without a confirmed result', status);
 }
 
 export class SandboxGateway {
@@ -102,8 +158,9 @@ export class SandboxGateway {
       ? AbortSignal.any([context.signal, init.signal])
       : context?.signal ?? init.signal;
     signal?.throwIfAborted();
+    let res: Response | undefined;
     try {
-      const res = await fetch(this.endpoint + route, {
+      res = await fetch(this.endpoint + route, {
         ...init, signal, redirect: 'manual',
         headers: {
           ...init.headers,
@@ -113,24 +170,24 @@ export class SandboxGateway {
         },
       });
       if (res.ok) return await read(res);
+      const error = await readError(res);
       if (res.headers.get('X-Tool-Dispatch') === 'not-forwarded') {
-        await res.body?.cancel().catch(() => undefined);
-        throw new SandboxError('NotForwarded', 'Tool request was not executed (HTTP ' + res.status + ')',
+        throw failure('NotForwarded', 'Tool request was not executed (HTTP ' + res.status + ')', error,
           res.status, res.headers.get('Retry-After') ?? undefined);
       }
-      if (route === fsService + 'MakeDir' && res.status === 409) {
-        const error = await res.json().catch(() => undefined);
-        if (error?.code === 'already_exists') return read(Response.json({}));
-      } else {
-        await res.body?.cancel().catch(() => undefined);
+      if (route === fsService + 'MakeDir' && res.status === 409 && error?.code === 'already_exists') {
+        return read(Response.json({}));
       }
       const uncertain = mutation && (res.status === 408 || res.status === 429 || res.status >= 500);
-      throw new SandboxError(uncertain ? 'OutcomeUnknown' : 'OperationFailed', 'Tool request returned HTTP ' + res.status, res.status);
+      throw failure(uncertain ? 'OutcomeUnknown' : 'OperationFailed', 'Tool request returned HTTP ' + res.status, error, res.status);
     } catch (error) {
       if (error instanceof SandboxError) throw error;
       if (!mutation) signal?.throwIfAborted();
       // A lost response cannot confirm whether a command or file mutation executed.
-      throw new SandboxError(mutation ? 'OutcomeUnknown' : 'OperationFailed', 'Could not complete the tool request');
+      const network = error as (NodeJS.ErrnoException & { cause?: NodeJS.ErrnoException }) | undefined;
+      const code = network?.cause?.code ?? network?.code;
+      throw failure(mutation ? 'OutcomeUnknown' : 'OperationFailed', 'Could not complete the tool request',
+        { code: typeof code === 'string' ? code : undefined }, res?.status);
     }
   }
 
@@ -144,7 +201,7 @@ export class SandboxGateway {
       method: 'POST', body: startFrame(command, cwd),
       signal: deadline,
       headers: { 'Content-Type': 'application/connect+json', 'Connect-Protocol-Version': '1', 'Connect-Timeout-Ms': String(timeout) },
-    }, true, async res => commandResult(Buffer.from(await res.arrayBuffer())));
+    }, true, async res => commandResult(Buffer.from(await res.arrayBuffer()), res.status));
   }
 
   private rpc(method: string, args: object, mutation: boolean): Promise<{ entries?: WireEntry[]; entry?: WireEntry }> {
@@ -169,8 +226,7 @@ export class SandboxGateway {
   async read(path: string): Promise<Buffer> {
     return this.request(fileRoute(path), {}, false, async res => {
       if (res.status === 200) return Buffer.from(await res.arrayBuffer());
-      await res.body?.cancel();
-      throw new SandboxError('OperationFailed', `File read returned HTTP ${res.status}`);
+      throw failure('OperationFailed', `File read returned HTTP ${res.status}`, await readError(res), res.status);
     });
   }
 
@@ -179,10 +235,10 @@ export class SandboxGateway {
     const form = new FormData();
     form.append('file', new Blob([Uint8Array.from(data)]), path);
     await this.request(route, { method: 'POST', body: form }, true, async res => {
-      await res.body?.cancel().catch(() => undefined);
       if (res.status !== 200 && res.status !== 201) {
-        throw new SandboxError('OutcomeUnknown', `File write returned HTTP ${res.status}`);
+        throw failure('OutcomeUnknown', `File write returned HTTP ${res.status}`, await readError(res), res.status);
       }
+      await res.body?.cancel().catch(() => undefined);
     });
   }
 
